@@ -19,11 +19,22 @@ from unittest.mock import patch
 # Die Tests prüfen ausschließlich unseren Adapter. So bleiben sie auch ohne
 # installierte Laufzeitabhängigkeiten auf einem Entwicklungsrechner ausführbar.
 try:
-    import pyicloud  # noqa: F401
+	import pyicloud  # noqa: F401
 except ImportError:
-    pyicloudModule = types.ModuleType("pyicloud")
-    pyicloudModule.PyiCloudService = type("PyiCloudService", (), {})
-    sys.modules["pyicloud"] = pyicloudModule
+	pyicloudModule = types.ModuleType("pyicloud")
+	pyicloudModule.PyiCloudService = type("PyiCloudService", (), {})
+	sys.modules["pyicloud"] = pyicloudModule
+
+# Andere Testmodule können den pyicloud-Stub bereits ohne Exceptions angelegt haben.
+try:
+	from pyicloud.exceptions import PyiCloudTrustedDeviceVerificationException
+except ImportError:
+	pyicloudExceptions = types.ModuleType("pyicloud.exceptions")
+	pyicloudExceptions.PyiCloudTrustedDeviceVerificationException = type(
+		"PyiCloudTrustedDeviceVerificationException", (Exception,), {}
+	)
+	sys.modules["pyicloud.exceptions"] = pyicloudExceptions
+	from pyicloud.exceptions import PyiCloudTrustedDeviceVerificationException
 
 try:
     import yaml  # noqa: F401
@@ -40,47 +51,73 @@ from lib.apple import (
 
 
 class FakeApi:
-    def __init__(
-        self,
-        *,
-        requestResults: list[bool],
-        validationResults: list[bool] | None = None,
-        securityKeys: list[str] | None = None,
-        trustOnRefresh: bool = False,
-        requires2fa: bool = True,
-        requires2sa: bool = False,
-        deliveryMethod: str = "trusted_device",
-    ) -> None:
-        self.requires_2fa = requires2fa
-        self.requires_2sa = requires2sa
-        self.security_key_names = securityKeys
-        self.two_factor_delivery_method = deliveryMethod
-        self.two_factor_delivery_notice = None
-        self.requestResults = list(requestResults)
-        self.validationResults = list(validationResults or [True])
-        self.trustOnRefresh = trustOnRefresh
-        self.events: list[str] = []
+	def __init__(
+		self,
+		*,
+		requestResults: list[bool],
+		validationResults: list[bool | Exception] | None = None,
+		securityKeys: list[str] | None = None,
+		trustOnRefresh: bool = False,
+		requires2fa: bool = True,
+		requires2sa: bool = False,
+		deliveryMethod: str = "trusted_device",
+		smsAvailable: bool = False,
+	) -> None:
+		"""Stellt steuerbare Apple-Antworten ohne Netzwerk- oder Dateizugriff bereit."""
+		self.requires_2fa = requires2fa
+		self.requires_2sa = requires2sa
+		self.security_key_names = securityKeys
+		self.two_factor_delivery_method = deliveryMethod
+		self.two_factor_delivery_notice = None
+		self.requestResults = list(requestResults)
+		self.validationResults = list(validationResults or [True])
+		self.trustOnRefresh = trustOnRefresh
+		self.smsAvailable = smsAvailable
+		self.events: list[str] = []
 
-    def request_2fa_code(self) -> bool:
-        self.events.append("request")
-        return self.requestResults.pop(0)
+	def request_2fa_code(self) -> bool:
+		"""Protokolliert eine reguläre Zustellung für die Reihenfolgeprüfung."""
+		self.events.append("request")
+		return self.requestResults.pop(0)
 
-    def authenticate(self, *, force_refresh: bool = False) -> None:
-        self.events.append(f"authenticate:{force_refresh}")
-        if self.trustOnRefresh:
-            self.requires_2fa = False
-        else:
-            self.two_factor_delivery_method = "trusted_device"
+	def _can_request_sms_2fa_code(self) -> bool:
+		"""Simuliert die verfügbare SMS-Route der festgelegten pyicloud-Version."""
+		self.events.append("can_sms")
+		return self.smsAvailable
 
-    def validate_2fa_code(self, code: str) -> bool:
-        self.events.append(f"validate:{code}")
-        result = self.validationResults.pop(0)
-        if result:
-            self.requires_2fa = False
-        return result
+	def _request_sms_2fa_code(self) -> bool:
+		"""Wechselt wie pyicloud auf die SMS-Zustellung und deren Code-Prüfung."""
+		self.events.append("request_sms")
+		self.two_factor_delivery_method = "sms"
+		return True
+
+	def authenticate(self, *, force_refresh: bool = False) -> None:
+		"""Erneuert die Challenge oder meldet eine inzwischen vertraute Session."""
+		self.events.append(f"authenticate:{force_refresh}")
+
+		# Der Test kann das Ende der 2FA bereits während der Neuanmeldung vorgeben.
+		if self.trustOnRefresh:
+			self.requires_2fa = False
+		else:
+			self.two_factor_delivery_method = "trusted_device"
+
+	def validate_2fa_code(self, code: str) -> bool:
+		"""Unterscheidet bestätigte und abgelehnte Codes von Bridge-Exceptions."""
+		self.events.append(f"validate:{code}")
+		result = self.validationResults.pop(0)
+
+		# Bridge-Fehler verlassen pyicloud als Exception statt als False-Rückgabe.
+		if isinstance(result, Exception):
+			raise result
+
+		# Nur eine tatsächlich erfolgreiche Bestätigung vertraut die Session.
+		if result:
+			self.requires_2fa = False
+
+		return result
 
 
-class InteractiveAuthTests(unittest.TestCase):
+class AuthTestCase(unittest.TestCase):
     account = SimpleNamespace(name="jamo")
     config = SimpleNamespace()
 
@@ -109,6 +146,8 @@ class InteractiveAuthTests(unittest.TestCase):
 
         return output.getvalue()
 
+
+class InteractiveAuthTests(AuthTestCase):
     def test_requests_bridge_challenge_before_reading_code(self) -> None:
         api = FakeApi(requestResults=[True])
 
@@ -197,7 +236,7 @@ class InteractiveAuthTests(unittest.TestCase):
             validationResults=[False] * MAX_2FA_ATTEMPTS,
         )
 
-        with self.assertRaisesRegex(RuntimeError, "3 times"):
+        with self.assertRaisesRegex(RuntimeError, "3 attempts"):
             self.run_auth(api, ["111111", "222222", "333333"])
 
         self.assertEqual(api.events.count("request"), MAX_2FA_ATTEMPTS)
@@ -249,6 +288,154 @@ class InteractiveAuthTests(unittest.TestCase):
             self.run_auth(api, [])
 
         self.assertEqual(api.events, [])
+
+
+class BridgeRecoveryTests(AuthTestCase):
+	def bridge_error(self) -> PyiCloudTrustedDeviceVerificationException:
+		"""Bildet den gemeldeten HTTP-403 aus Apples viertem Bridge-Schritt nach."""
+		return PyiCloudTrustedDeviceVerificationException(
+			"Trusted-device bridge step 4 failed with status 403."
+		)
+
+	def test_bridge_403_refreshes_challenge_before_requesting_sms(self) -> None:
+		"""Prüft, dass ein Bridge-Abbruch mit neuem Kontext und neuem SMS-Code weiterläuft."""
+		api = FakeApi(
+			requestResults=[True],
+			validationResults=[self.bridge_error(), True],
+			smsAvailable=True,
+		)
+
+		with self.assertLogs("findmy2mqtt.apple", level="WARNING") as logs:
+			output = self.run_auth(api, ["111111", "234567"])
+
+		self.assertEqual(
+			api.events,
+			[
+				"request", "discard", "input", "validate:111111",
+				"authenticate:True", "can_sms", "request_sms",
+				"discard", "input", "validate:234567",
+			],
+		)
+		self.assertIn("Verification code requested via: sms", output)
+		self.assertNotIn("rejected the verification code", "\n".join(logs.output))
+		self.assertFalse(api.requires_2fa)
+
+	def test_bridge_error_without_sms_retries_fresh_trusted_device_challenge(self) -> None:
+		"""Erlaubt einen begrenzten neuen Geräteversuch, wenn Apple keine SMS anbietet."""
+		api = FakeApi(
+			requestResults=[True, True],
+			validationResults=[self.bridge_error(), True],
+		)
+
+		self.run_auth(api, ["111111", "234567"])
+
+		self.assertEqual(
+			api.events,
+			[
+				"request", "discard", "input", "validate:111111",
+				"authenticate:True", "can_sms", "request",
+				"discard", "input", "validate:234567",
+			],
+		)
+
+	def test_repeated_bridge_errors_stop_at_shared_attempt_limit(self) -> None:
+		"""Verhindert unbegrenzte Anmeldungen und Code-Anforderungen bei dauerhaften Fehlern."""
+		api = FakeApi(
+			requestResults=[True] * MAX_2FA_ATTEMPTS,
+			validationResults=[self.bridge_error()] * MAX_2FA_ATTEMPTS,
+		)
+
+		with self.assertRaisesRegex(RuntimeError, "trusted-device verification failed after 3"):
+			self.run_auth(api, ["111111", "222222", "333333"])
+
+		self.assertEqual(api.events.count("request"), MAX_2FA_ATTEMPTS)
+		self.assertEqual(api.events.count("authenticate:True"), MAX_2FA_ATTEMPTS - 1)
+		self.assertTrue(api.requires_2fa)
+
+	def test_rejected_sms_code_requests_another_sms_instead_of_bridge(self) -> None:
+		"""Behält nach dem Wechsel auch bei einer abgelehnten SMS den passenden Zustellweg."""
+		api = FakeApi(
+			requestResults=[True],
+			validationResults=[self.bridge_error(), False, True],
+			smsAvailable=True,
+		)
+
+		self.run_auth(api, ["111111", "222222", "333333"])
+
+		self.assertEqual(api.events.count("request"), 1)
+		self.assertEqual(api.events.count("request_sms"), 2)
+		self.assertEqual(api.events.count("authenticate:True"), 1)
+		self.assertFalse(api.requires_2fa)
+
+	def test_refresh_after_bridge_error_can_already_trust_session(self) -> None:
+		"""Überspringt weitere Codes, wenn die Neuanmeldung bereits eine vertraute Session liefert."""
+		api = FakeApi(
+			requestResults=[True],
+			validationResults=[self.bridge_error()],
+			smsAvailable=True,
+			trustOnRefresh=True,
+		)
+
+		self.run_auth(api, ["111111"])
+
+		self.assertEqual(
+			api.events,
+			["request", "discard", "input", "validate:111111", "authenticate:True"],
+		)
+
+	def test_unrelated_validation_error_does_not_start_sms_recovery(self) -> None:
+		"""Lässt fachfremde Exceptions unverändert durch, statt sie als Bridge-Fehler zu behandeln."""
+		api = FakeApi(
+			requestResults=[True],
+			validationResults=[RuntimeError("unrelated failure")],
+			smsAvailable=True,
+		)
+
+		with self.assertRaisesRegex(RuntimeError, "unrelated failure"):
+			self.run_auth(api, ["111111"])
+
+		self.assertNotIn("authenticate:True", api.events)
+		self.assertNotIn("request_sms", api.events)
+
+	def test_sms_delivery_error_stops_before_another_code_prompt(self) -> None:
+		"""Fragt nach einer gescheiterten SMS-Zustellung keinen nicht angeforderten Code ab."""
+		api = FakeApi(
+			requestResults=[True],
+			validationResults=[self.bridge_error()],
+			smsAvailable=True,
+		)
+
+		with (
+			patch.object(api, "_request_sms_2fa_code", side_effect=RuntimeError("SMS failed")),
+			self.assertRaisesRegex(RuntimeError, "SMS failed"),
+		):
+			self.run_auth(api, ["111111"])
+
+		self.assertEqual(api.events.count("input"), 1)
+
+	def test_bridge_and_code_rejections_share_attempt_limit(self) -> None:
+		"""Zählt einen Bridge-Abbruch und zwei SMS-Ablehnungen als insgesamt drei Versuche."""
+		api = FakeApi(
+			requestResults=[True],
+			validationResults=[self.bridge_error(), False, False],
+			smsAvailable=True,
+		)
+
+		with self.assertRaisesRegex(RuntimeError, "did not complete after 3 attempts"):
+			self.run_auth(api, ["111111", "222222", "333333"])
+
+		self.assertEqual(api.events.count("input"), MAX_2FA_ATTEMPTS)
+		self.assertEqual(api.events.count("request_sms"), 2)
+
+	def test_positive_validation_does_not_hide_incomplete_session_trust(self) -> None:
+		"""Meldet keinen Erfolg, solange die Session trotz positiver Prüfung weiter 2FA verlangt."""
+		api = FakeApi(requestResults=[True])
+
+		with (
+			patch.object(api, "validate_2fa_code", return_value=True),
+			self.assertRaisesRegex(RuntimeError, "session still requires 2FA"),
+		):
+			self.run_auth(api, ["111111"])
 
 
 if __name__ == "__main__":

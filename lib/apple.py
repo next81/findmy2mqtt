@@ -87,51 +87,76 @@ def _print_2fa_delivery(api: PyiCloudService) -> None:
 
 
 def _request_2fa_code(
-    api: PyiCloudService,
-    account: AccountConfig,
+	api: PyiCloudService,
+	account: AccountConfig,
+	*,
+	prefer_sms: bool = False,
 ) -> bool:
-    """Start pyicloud's active 2FA route, refreshing stale auth state once."""
-    requestCode = getattr(api, "request_2fa_code", None)
-    if not callable(requestCode):
-        raise RuntimeError(
-            "installed pyicloud does not expose 2FA code delivery"
-        )
+	"""Fordert einen aktuellen Code an und erneuert veralteten 2FA-Zustand einmal."""
+	requestCode = getattr(api, "request_2fa_code", None)
 
-    refreshed = False
+	# Ohne Zustellmethode der Bibliothek darf kein Code ohne Challenge abgefragt werden.
+	if not callable(requestCode):
+		raise RuntimeError(
+			"installed pyicloud does not expose 2FA code delivery"
+		)
 
-    # Ein gültiges, aber noch nicht vertrautes Session-Token kann einen alten
-    # Prozess überleben. Der für die Code-Prüfung benötigte Bridge-Kontext wird
-    # von pyicloud dagegen absichtlich nicht persistiert. Ohne Delivery-Methode
-    # würde request_2fa_code() erst nach einem langen Bridge-Timeout scheitern.
-    if getattr(api, "two_factor_delivery_method", "unknown") == "unknown":
-        refreshed = True
-        if not _refresh_2fa_state(api, account):
-            return False
+	refreshed = False
 
-    def request_active_code() -> bool:
-        # Der Trusted-Device-Ablauf wartet auf Apples Push-Antwort und wechselt
-        # erst nach einem Timeout auf SMS. Der Hinweis muss vor dem blockierenden
-        # Aufruf sichtbar sein, damit eine vorschnelle Eingabe nicht im
-        # Terminalpuffer landet.
-        print(
-            "Requesting a new Apple verification code. This can take up to "
-            "30 seconds; wait for the code prompt before pressing Enter.",
-            flush=True,
-        )
-        return bool(requestCode())
+	# Persistierte Tokens enthalten keinen flüchtigen Bridge-Kontext. Eine neue
+	# Anmeldung verhindert, dass die Zustellung erst nach einem Timeout scheitert.
+	if getattr(api, "two_factor_delivery_method", "unknown") == "unknown":
+		refreshed = True
 
-    if request_active_code():
-        _print_2fa_delivery(api)
-        return True
+		# Eine zwischenzeitlich vertraute Session benötigt keinen weiteren Code.
+		if not _refresh_2fa_state(api, account):
+			return False
 
-    if not refreshed:
-        if not _refresh_2fa_state(api, account):
-            return False
-        if request_active_code():
-            _print_2fa_delivery(api)
-            return True
+	def request_active_code() -> bool:
+		"""Wählt nach einem Bridge-Fehler bevorzugt die verfügbare SMS-Zustellung."""
+		# pyicloud 2.6.5 bietet die gezielte SMS-Auswahl nur intern an. Diese
+		# beiden Zugriffe bleiben hier gekapselt; die Bibliothek verwaltet dabei
+		# Telefonnummer, Bridge-Abbau und den passenden SMS-Prüfendpunkt selbst.
+		if prefer_sms:
+			canRequestSms = getattr(api, "_can_request_sms_2fa_code", None)
+			requestSms = getattr(api, "_request_sms_2fa_code", None)
 
-    raise RuntimeError("Apple could not request a new verification code")
+			# SMS wird nur bei einer von pyicloud bestätigten Zustellroute angefordert.
+			if callable(canRequestSms) and callable(requestSms) and canRequestSms():
+				print("Requesting a new Apple verification code by SMS.", flush=True)
+				return bool(requestSms())
+
+			LOG.warning(
+				"SMS delivery is unavailable; retrying the trusted-device "
+				"route with a fresh challenge."
+			)
+
+		# Der Hinweis erscheint vor dem blockierenden Push-Aufruf, damit eine
+		# vorschnelle Eingabe nicht mit dem späteren Code verwechselt wird.
+		print(
+			"Requesting a new Apple verification code. This can take up to "
+			"30 seconds; wait for the code prompt before pressing Enter.",
+			flush=True,
+		)
+		return bool(requestCode())
+
+	# Erst nach bestätigter Zustellung darf die interaktive Code-Eingabe beginnen.
+	if request_active_code():
+		_print_2fa_delivery(api)
+		return True
+
+	# Eine erfolglose Zustellung darf genau einmal mit neuer Anmeldung starten.
+	if not refreshed:
+		# Eine inzwischen vertraute Session benötigt keine weitere Zustellung.
+		if not _refresh_2fa_state(api, account):
+			return False
+
+		# Auch nach dem Zustandswechsel muss Apple die Zustellung bestätigen.
+		if request_active_code():
+			_print_2fa_delivery(api)
+			return True
+
+	raise RuntimeError("Apple could not request a new verification code")
 
 
 def _discard_buffered_terminal_input() -> None:
@@ -197,63 +222,107 @@ def _refresh_2fa_state(
 
 
 def interactive_auth(config: Config, account: AccountConfig) -> None:
-    # Authentifizierung bleibt absichtlich ein interaktiver CLI-Schritt und läuft
-    # nicht im Daemon. Ein Service-Neustart kann daher niemals auf Eingaben warten.
-    api = create_api(config, account)
-    LOG.info("Apple login succeeded for %s", account.name)
+	"""Schließt den interaktiven Login mit begrenzten Versuchen und SMS-Fallback ab."""
+	from pyicloud.exceptions import PyiCloudTrustedDeviceVerificationException
 
-    securityKeys = _security_key_names(api)
-    if securityKeys:
-        raise RuntimeError(
-            f"{account.name}: Apple requires a registered security key "
-            f"({', '.join(securityKeys)}); findmy2mqtt currently supports "
-            "numeric verification codes only"
-        )
+	# Authentifizierung bleibt außerhalb des Daemons, damit ein Service-Neustart
+	# niemals auf eine interaktive Eingabe wartet.
+	api = create_api(config, account)
+	LOG.info("Apple login succeeded for %s", account.name)
 
-    if getattr(api, "requires_2fa", False):
-        LOG.info("Two-factor authentication is required.")
+	securityKeys = _security_key_names(api)
 
-        for attempt in range(1, MAX_2FA_ATTEMPTS + 1):
-            if not _request_2fa_code(api, account):
-                LOG.info("Apple session for %s is already trusted.", account.name)
-                break
+	# Registrierte Sicherheitsschlüssel können nicht durch Zahlencodes ersetzt werden.
+	if securityKeys:
+		raise RuntimeError(
+			f"{account.name}: Apple requires a registered security key "
+			f"({', '.join(securityKeys)}); findmy2mqtt currently supports "
+			"numeric verification codes only"
+		)
 
-            code = _read_2fa_code()
+	# Nur eine noch nicht vollständig bestätigte Anmeldung benötigt den Code-Ablauf.
+	if getattr(api, "requires_2fa", False):
+		LOG.info("Two-factor authentication is required.")
+		preferSms = False
 
-            validateCode = getattr(api, "validate_2fa_code", None)
-            if not callable(validateCode):
-                raise RuntimeError(
-                    "installed pyicloud does not expose 2FA code validation"
-                )
+		# Auch Bridge-Fehler verbrauchen einen Versuch, damit keine Endlosschleife entsteht.
+		for attempt in range(1, MAX_2FA_ATTEMPTS + 1):
+			# Eine während der Wiederherstellung vertraute Session braucht keinen Code.
+			if not _request_2fa_code(api, account, prefer_sms=preferSms):
+				LOG.info("Apple session for %s is already trusted.", account.name)
+				break
 
-            # Der HSA2-Bridge-Ablauf kann intern einen HTTP-409-Status als
-            # verifyStatus weiterreichen und dennoch erfolgreich abschließen.
-            # Maßgeblich ist ausschließlich pyiclouds boolescher Rückgabewert.
-            if validateCode(code):
-                LOG.info("2FA completed for %s", account.name)
-                break
+			code = _read_2fa_code()
+			validateCode = getattr(api, "validate_2fa_code", None)
 
-            if attempt == MAX_2FA_ATTEMPTS:
-                raise RuntimeError(
-                    "Apple rejected the verification code "
-                    f"{MAX_2FA_ATTEMPTS} times"
-                )
+			# Ohne Prüfmethode darf die CLI keinen erfolgreichen Login melden.
+			if not callable(validateCode):
+				raise RuntimeError(
+					"installed pyicloud does not expose 2FA code validation"
+				)
 
-            LOG.warning(
-                "Apple rejected the verification code; requesting a new code "
-                "(%s/%s).",
-                attempt,
-                MAX_2FA_ATTEMPTS,
-            )
+			try:
+				# HTTP 409 kann innerhalb der Bridge erfolgreich sein. Maßgeblich
+				# bleiben der Rückgabewert und der anschließende 2FA-Sessionzustand.
+				verified = bool(validateCode(code))
+			except PyiCloudTrustedDeviceVerificationException as exc:
+				# Ein Bridge-Abbruch beweist keinen falschen Code. Der verbrauchte
+				# Kontext muss vor einer weiteren Zustellung vollständig erneuert werden.
+				if attempt == MAX_2FA_ATTEMPTS:
+					raise RuntimeError(
+						"Apple trusted-device verification failed after "
+						f"{MAX_2FA_ATTEMPTS} attempts; authentication was not completed"
+					) from exc
 
-        # pyicloud 2.6.5 vertraut die Session nach erfolgreicher Code-Prüfung
-        # bereits in validate_2fa_code(); ein zweiter Trust-Aufruf ist unnötig.
+				LOG.warning(
+					"Apple trusted-device verification failed; starting a fresh "
+					"2FA challenge and using SMS when available (%s/%s).",
+					attempt,
+					MAX_2FA_ATTEMPTS,
+				)
+				preferSms = True
 
-    if getattr(api, "requires_2sa", False):
-        raise RuntimeError(
-            f"{account.name}: legacy Apple two-step authentication (2SA) "
-            "is not supported; use two-factor authentication (2FA/HSA2)"
-        )
+				# Ist die Session inzwischen vertraut, entfällt auch der SMS-Fallback.
+				if not _refresh_2fa_state(api, account):
+					LOG.info("Apple session for %s is already trusted.", account.name)
+					break
+
+				continue
+
+			# Ein positiver Prüfrückgabewert allein genügt bei weiterhin offener 2FA nicht.
+			if verified:
+				# Fehlgeschlagenes Session-Vertrauen darf nicht als Erfolg erscheinen.
+				if getattr(api, "requires_2fa", False):
+					raise RuntimeError(
+						f"{account.name}: Apple session still requires 2FA "
+						"after verification; authentication was not completed"
+					)
+
+				LOG.info("2FA completed for %s", account.name)
+				break
+
+			# Abgelehnte Codes und Bridge-Abbrüche teilen sich dasselbe Versuchslimit.
+			if attempt == MAX_2FA_ATTEMPTS:
+				raise RuntimeError(
+					"Apple verification did not complete after "
+					f"{MAX_2FA_ATTEMPTS} attempts"
+				)
+
+			LOG.warning(
+				"Apple rejected the verification code; requesting a new code "
+				"(%s/%s).",
+				attempt,
+				MAX_2FA_ATTEMPTS,
+			)
+
+		# validate_2fa_code() vertraut die Session bereits; kein zweiter Trust-Aufruf.
+
+	# Der alte 2SA-Ablauf bleibt ausdrücklich ausgeschlossen.
+	if getattr(api, "requires_2sa", False):
+		raise RuntimeError(
+			f"{account.name}: legacy Apple two-step authentication (2SA) "
+			"is not supported; use two-factor authentication (2FA/HSA2)"
+		)
 
 
 class AppleAccount:

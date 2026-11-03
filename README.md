@@ -305,6 +305,27 @@ Eingabeaufforderung für den Bestätigungscode warten und nicht vorzeitig Enter
 drücken. Während der Wartezeit eingegebene Zeichen werden vor der eigentlichen
 Code-Eingabe verworfen.
 
+Bricht die Prüfung über ein vertrauenswürdiges Gerät mit einem Bridge-Fehler ab
+(zum Beispiel `Trusted-device bridge step 4 failed with status 403`), startet
+`findmy2mqtt auth` eine frische 2FA-Anmeldung und fordert bevorzugt einen neuen
+SMS-Code an, sofern Apple diese Zustellung für den Account anbietet. Erst nach
+der angezeigten Zustellung den dazugehörigen neuen Code eingeben. Ohne SMS-Route
+wird die Geräteprüfung mit neuer Challenge wiederholt. Insgesamt sind höchstens
+drei Code-Prüfungen erlaubt; Bridge-Abbrüche zählen dabei mit. Ein Bridge-Fehler
+allein bedeutet nicht, dass ein falscher Code eingegeben wurde.
+
+Für eine erneute Anmeldung im Dauerbetrieb den Dienst vorher anhalten, damit
+Daemon und CLI nicht gleichzeitig die Sessiondateien desselben Accounts ändern:
+
+```bash
+sudo systemctl stop findmy2mqtt
+sudo findmy2mqtt auth person1
+sudo findmy2mqtt devices person1
+sudo systemctl start findmy2mqtt
+```
+
+Die Sessiondateien müssen für diesen Wiederholungsablauf nicht gelöscht werden.
+
 ## Dauerbetrieb
 
 ```bash
